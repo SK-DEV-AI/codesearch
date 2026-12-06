@@ -43,14 +43,58 @@ _LAST: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
 
 _JCODE_CONFIG = os.path.expanduser("~/.jcode/config.toml")
 _DEFAULT_BASE_URL = "http://127.0.0.1:11435/v1"
-_DEFAULT_MODEL = "reflection/beam:free"
+# A model NAME can be retired out from under a running tool: `reflection/beam:free`
+# started answering 403 "The free Beam 1.0 tier has ended" for every request
+# while nothing in the tool noticed. So the lane carries an ordered list of FREE
+# names and walks it when a gateway says the name is gone. Probe with
+# websearch/probe_models.py; keep this list free-only.
+_FAILOVER = (
+    "reflection/beam-contributor:free",   # 1M ctx, ~2.0-2.6s, answers
+    "recursive/flint-v1.1:free",          # 262k ctx, ~2.6s
+    "stealth/glyph-cluster:free",         # 256k ctx, ~11s
+)
+_DEFAULT_MODEL = _FAILOVER[0]
+
+_MODEL_GONE_WORDS = ("has ended", "retired", "not found", "not recognized",
+                     "unknown model", "no such model", "does not exist",
+                     "not available", "deprecated")
+
+
+def model_unavailable(status: int, body: str) -> bool:
+    """True when the failure is about the NAME, not about the request."""
+    if status in (403, 404):
+        return True
+    if status != 400:
+        return False
+    low = (body or "").lower()
+    return "model" in low and any(w in low for w in _MODEL_GONE_WORDS)
+
+
+def models() -> list[str]:
+    """Ordered model names for the in-tool lane (env pin first, free list after)."""
+    out: list[str] = []
+    first = (os.environ.get("DISTILL_MODEL") or "").strip()
+    if first:
+        out.append(first)
+    for name in (os.environ.get("DISTILL_MODEL_FALLBACKS") or "").split(","):
+        name = name.strip()
+        if name and name not in out:
+            out.append(name)
+    for name in _FAILOVER:
+        if name not in out:
+            out.append(name)
+    return out
 
 # The same Beam model is served by the local opencode proxy as well. When the
 # cmdcode2api gateway's daily quota is spent it answers 429 for the rest of the
 # day, so the proxy is the endpoint that keeps summarisation working. Both are
 # the in-tool model; only the gateway differs.
 _PROXY_BASE_URL = "http://127.0.0.1:8787/v1"
-_PROXY_MODEL = "beam-free"
+# `beam-free` is GONE from that gateway (HTTP 400, upstream protocol mismatch).
+# These are its current free routes; the whole free pool answers 429 when drained.
+_PROXY_MODEL = "deepseek-v4.1-flash-free"
+_PROXY_MODELS = ("deepseek-v4.1-flash-free", "hy4-flash-free",
+                 "tinsel-alpha-free", "seaglass-alpha-free")
 _PROXY_DEFAULT_KEY = "local-dev-key"  # the local proxy's dev key
 
 # A 429 that says the QUOTA is spent will not clear on the next attempt, so an
@@ -117,7 +161,8 @@ def local_endpoint() -> dict:
     if not key:
         return {}
     return {"provider": "local", "base_url": base_url,
-            "model": model, "api_key": key, "rotate": False}
+            "model": model, "models": [model] + [m for m in models() if m != model],
+            "api_key": key, "rotate": False}
 
 
 def proxy_endpoint() -> dict:
@@ -135,6 +180,7 @@ def proxy_endpoint() -> dict:
     key = ((os.environ.get("DISTILL_PROXY_API_KEY") or "").strip()
            or _PROXY_DEFAULT_KEY)
     return {"provider": "proxy", "base_url": base_url, "model": model,
+            "models": [model] + [m for m in _PROXY_MODELS if m != model],
             "api_key": key, "rotate": False}
 
 
@@ -297,6 +343,15 @@ async def _one(ep: dict, messages: list[dict], *, max_tokens: int,
             continue
         if resp.status_code != 200:
             last = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            if ep.get("models") and model_unavailable(resp.status_code, resp.text):
+                spare = [m for m in ep["models"] if m != ep["model"]]
+                if spare:
+                    logger.info("llm: model %s is gone, trying %s",
+                                ep["model"], spare[0])
+                    ep["models"] = spare
+                    ep = {**ep, "model": spare[0]}
+                    last = f"{spare[0]} unavailable: {resp.text[:120]}"
+                    continue
             if resp.status_code in (429, 500, 502, 503, 504):
                 # A 429 is usually a spent quota rather than a hiccup: one
                 # retry here, then chat() moves on to the next endpoint.
