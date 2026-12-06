@@ -84,7 +84,8 @@ working tree use ripgrep/ast-grep/serena MCPs instead.
 
 ## When to use what
 
-- **search_all** (flagship): broad multi-source discovery (18 lanes) with embedding
+- **search_all** (flagship): broad multi-source discovery (up to 18 lanes, depending
+  on which optional keys/inputs are configured) with embedding
   dedup + hybrid rank + rerank + optional synthesis. Start here for open-ended
   questions.
 - **analyze**: deep single-repo understanding.
@@ -210,13 +211,13 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "properties": {
                     "name": {"type": "string"},
                     "registry": {"type": "string", "default": "auto"},
-                    "action": {"type": "string", "enum": ["npm_versions","pypi_versions","crates_versions","npm_dist_tags","npm_get_version","pypi_get_version","crates_get_version","crates_get_readme","crates_summary","depsdev_dependencies","depsdev_info","depsdev_advisory","depsdev_query","npm_time","crates_downloads","crates_reverse_deps","crates_owners","crates_categories","crates_keywords","npm_search","crates_search"], "description": "list versions: npm_versions|pypi_versions|crates_versions; one version: npm_get_version|pypi_get_version|crates_get_version (version='latest' OK); npm_dist_tags; crates_get_readme|crates_summary; depsdev_dependencies|depsdev_info|depsdev_advisory|depsdev_query. Full metadata: use pkg."},
+                    "action": {"type": "string", "enum": ["npm_versions","pypi_versions","crates_versions","npm_dist_tags","npm_get_version","pypi_get_version","crates_get_version","crates_get_readme","crates_summary","depsdev_dependencies","depsdev_info","depsdev_advisory","depsdev_query","npm_time","crates_downloads","crates_reverse_deps","crates_owners","crates_categories","crates_keywords","npm_search","crates_search"], "description": "REQUIRED: which query to run. list versions: npm_versions|pypi_versions|crates_versions; one version: npm_get_version|pypi_get_version|crates_get_version (version='latest' OK); npm_dist_tags; crates_get_readme|crates_summary; depsdev_dependencies|depsdev_info|depsdev_advisory|depsdev_query. Omitting it used to fall through to a generic search across every configured registry, which is not what this tool promises. Full metadata: use pkg."},
                     "version": {"type": "string", "description": "Package version (required for version-specific queries; 'latest' resolves to newest)"},
                     "advisory_id": {"type": "string", "description": "OSV advisory ID for depsdev_advisory"},
                     "hash_type": {"type": "string", "description": "Hash type for depsdev_query: SHA1, SHA256, etc"},
                     "hash_value": {"type": "string", "description": "Base64-encoded hash value for depsdev_query"},
                 },
-                "required": ["name"],
+                "required": ["name", "action"],
             },
         ),
         Tool(
@@ -849,6 +850,24 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
 
         elif name == "search_package":
             action_type = str(arguments.get("action", ""))
+            if not action_type:
+                # Omitting the action used to fall through to `search_package(type="")`,
+                # which tries every configured registry - the opposite of this tool's
+                # "ONE registry" promise. Say what is wrong instead of guessing.
+                return _res({
+                    "success": False,
+                    "error": "search_package needs `action` (it selects the query; "
+                             "omitting it used to search every registry). Pick one: "
+                             "npm_versions, pypi_versions, crates_versions, "
+                             "npm_dist_tags, npm_get_version, pypi_get_version, "
+                             "crates_get_version, crates_get_readme, crates_summary, "
+                             "depsdev_dependencies, depsdev_info, depsdev_advisory, "
+                             "depsdev_query, npm_time, crates_downloads, "
+                             "crates_reverse_deps, crates_owners, crates_categories, "
+                             "crates_keywords, npm_search, crates_search",
+                    "hint": "set registry too (npm|pypi|crates|auto) when the action "
+                            "does not imply one",
+                }, False)
             pkg_name = str(arguments.get("name", ""))
             if action_type == "npm_get_version":
                 r = await npm_get_version(name=pkg_name, version=str(arguments.get("version","")))
