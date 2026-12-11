@@ -222,7 +222,7 @@ async def test_synthesis_records_provider(monkeypatch):
     monkeypatch.setattr(llm, "chat", fake_chat)
     llm.begin()
     merged = {"deduped_results": [{"source": "s", "title": "t", "text": "hi"}]}
-    await server._run_synthesis(merged, "q", {})
+    await server._run_synthesis(merged, "q", {"use_model": True})
     assert merged["synthesis"] == "synth text"
     assert merged.get("synthesis_provider")
     assert "model_calls" in merged

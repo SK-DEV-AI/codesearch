@@ -102,7 +102,7 @@ async def test_synthesis_exposes_parity_fields(monkeypatch):
     llm.begin()
     merged = {"deduped_results": [{"source": "s", "title": "t", "text": "hi",
                                     "url": "http://example.com/x"}]}
-    await server._run_synthesis(merged, "q", {})
+    await server._run_synthesis(merged, "q", {"use_model": True})
     assert merged["synthesis"] == "synth text"
     assert merged.get("synthesis_provider")
     assert "model_calls" in merged

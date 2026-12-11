@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 from typing import Any
@@ -136,6 +137,8 @@ search_all -> multi-source -> dedup -> hybrid rank -> reranker -> synthesis (fre
 _SE_TAGS = re.compile(r"(?i)\b(react|typescript|javascript|python|rust|golang?|docker|kubernetes|postgresql|mysql|sql|aws|git|node\.?js|angular|vue|django|flask|fastapi|spring|jvm|scala|kotlin|swift|ruby|rails|php|laravel|lua|c\+\+|csharp|dotnet|unity|unreal|tensorflow|pytorch|jax|linux|bash|shell|nix|nixos|ansible|terraform|graphql|rest|grpc|websocket|redis|mongodb|sqlite|svelte|next\.?js|nuxt|deno|bun)\b")
 _LI_PLATFORM = re.compile(r"(?i)\b(python|javascript|typescript|rust|golang?|java|ruby|php|swift|kotlin|lua|c\+\+|csharp|dart|elixir|haskell|scala|perl|r)\b")
 _LI_PLATFORM_MAP = {"python":"pypi","javascript":"npm","typescript":"npm","rust":"cargo","golang":"go","java":"maven","ruby":"rubygems","php":"packagist","swift":"swift","kotlin":"maven","csharp":"nuget","dart":"pub","elixir":"hex","haskell":"hackage","scala":"maven","perl":"cpan"}
+_SEARCH_ALL_POOL_CACHE: dict[tuple, tuple[float, list, dict]] = {}
+_SEARCH_ALL_POOL_TTL = 120
 
 
 def safe_int(v, default=0):
@@ -203,8 +206,12 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                     "so_sort": {"type": "string", "default": "votes", "description": "Stack Exchange sort: votes/activity/creation/relevance"},
                     "fromdate": {"type": "string", "description": "Stack Exchange results older than ISO date"},
                     "todate": {"type": "string", "description": "Stack Exchange results newer than ISO date"},
-                    "synthesize": {"type": "boolean", "default": True, "description": "Summarize top results into a concise answer with citations (free-first local route, Groq fallback; no-op only when no endpoint is configured)"},
-                    "compact": {"type": "boolean", "default": False, "description": "Compact mode: top-3 per lane, snippets <=300 chars, fewer sources (payload budget guard). Full capability remains reachable via explicit count/compact=false."},
+                    "synthesize": {"type": "boolean", "default": True, "description": "Request synthesis only when use_model=true; otherwise ignored."},
+                    "use_model": {"type": "boolean", "default": False, "description": "Opt in to model query expansion and synthesis. Off by default; reports zero model calls."},
+                    "raw": {"type": "boolean", "default": False, "description": "Compatibility mode: return the existing exhaustive lane arrays and fields."},
+                    "offset": {"type": "integer", "default": 0, "minimum": 0, "description": "Starting index in the cached, deduplicated ranked pool."},
+                    "limit": {"type": "integer", "description": "Page size in the deduplicated ranked pool; defaults to today's result count (count*2, max 50)."},
+                    "compact": {"type": "boolean", "default": False, "description": "Compact payload mode. The merged pool is cached briefly per process for continuation calls."},
                 },
                 "required": ["query"],
             },
@@ -676,11 +683,56 @@ def _availability_status(result) -> str:
     return "failed"
 
 
+def _lane_status_map(status: dict) -> dict:
+    """One readable status per search_all lane, instead of raw strings.
+
+    Extracted so the cached-continuation path and the fresh path cannot drift:
+    they used to build this shape with two slightly different rules.
+    """
+    out = {}
+    for name, status in (status or {}).items():
+        low = str(status).lower()
+        if "error" in low or "timeout" in low:
+            verdict = "failed"
+        elif "0 results" in low:
+            verdict = "empty"
+        elif low.startswith("success"):
+            verdict = "live"
+        else:
+            verdict = "empty"
+        out[name] = {"status": verdict, "reason": str(status)[:160]}
+    return out
+
+
+def _page_pool(pool: list, offset: int, limit: int) -> tuple[list, int, int | None]:
+    """Slice the ranked pool for continuation. Returns (page, total, next_offset).
+
+    `next_offset` is None when the slice reaches the end, and an offset past the
+    end returns an empty page with `next_offset` None - not a repeat of page 1,
+    which is how a caller walks a list forever.
+    """
+    total = len(pool)
+    start = max(0, int(offset or 0))
+    size = max(1, int(limit or 1))
+    page = pool[start:start + size]
+    nxt = start + len(page)
+    return page, total, (nxt if page and nxt < total else None)
+
+
 async def _run_synthesis(merged, query, arguments):
     """Run the optional synthesis step, mutating `merged` in place."""
     PROMPT_VERSION = "codesearch-synthesis-2026-10-30.1"
     merged.setdefault("synthesis", None)
-    want_synth = bool(arguments.get("synthesize", llm.endpoints() != []))
+    use_model = bool(arguments.get("use_model", False))
+    want_synth = use_model and bool(arguments.get("synthesize", True))
+    if not use_model:
+        merged["model_status"] = "disabled"
+        merged["synthesis"] = None
+        merged["sources"] = []
+        merged["sources_used"] = None
+        merged["sources_note"] = "sources/sources_used are synthesis citations and are unavailable because use_model=false"
+        merged["model_calls"] = llm.counts()
+        return
     if not llm.endpoints() and bool(arguments.get("synthesize", False)):
         merged["synthesis"] = ("synthesis skipped: no model endpoint configured "
                                 "— returning raw results; set DISTILL_API_KEY/GROQ_API_KEYS or pass synthesize=false")
@@ -1290,14 +1342,37 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
             language = str(arguments.get("language", ""))
             cnt = min(max(safe_int(arguments.get("count", 5)), 1), 50)
             compact = bool(arguments.get("compact", False))
+            raw_mode = bool(arguments.get("raw", False))
+            offset = max(0, safe_int(arguments.get("offset", 0)))
+            page_limit = min(max(safe_int(arguments.get("limit", cnt * 2), cnt * 2), 1), 100)
             if compact:
                 cnt = min(cnt, 3)
             lib = library or (query.split()[0] if query.strip() else "")
             fields_of_study = str(arguments.get("fields_of_study", "")).strip()
 
-            expanded = await expand_code_query(query)
+            use_model = bool(arguments.get("use_model", False))
+            expanded = await expand_code_query(query) if use_model else [query]
             code_q = expanded[1] if len(expanded) > 1 else query
 
+            cache_inputs = (query, library, version, owner, repo, language, cnt,
+                            fields_of_study, str(arguments.get("so_sort", "votes")),
+                            str(arguments.get("fromdate", "")), str(arguments.get("todate", "")),
+                            compact, use_model)
+            cached = _SEARCH_ALL_POOL_CACHE.get(cache_inputs)
+            if not raw_mode and cached and time.monotonic() - cached[0] < _SEARCH_ALL_POOL_TTL:
+                ranked_pool, cached_status, cached_total_raw = cached[1], cached[2], cached[3]
+                page, total, next_offset = _page_pool(ranked_pool, offset, page_limit)
+                data = {
+                    "results": page, "total": total, "returned": len(page),
+                    "next_offset": next_offset,
+                    "total_raw": cached_total_raw, "total_deduped": total,
+                    "lane_status": _lane_status_map(cached_status),
+                    "source_availability": cached_status, "model_status": "disabled",
+                    "model_calls": llm.counts(), "sources": [], "sources_used": None,
+                    "sources_note": "sources/sources_used are synthesis-only citations",
+                    "continued_from_cache": True,
+                }
+                return _res(data, bool(cached_total_raw))
             tasks = []
             task_names = []
 
@@ -1523,10 +1598,46 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
                 merged["reranker"] = "disabled — results are engine-ranked only (not reranked). " \
                     "Enable with: rm ~/.local/share/reranker-rust/disabled"
 
+            if merged.get("deduped_results") and not raw_mode:
+                _SEARCH_ALL_POOL_CACHE[cache_inputs] = (
+                    time.monotonic(), [dict(item) for item in merged["deduped_results"]],
+                    source_availability, merged["total_raw"])
+                for key, value in list(_SEARCH_ALL_POOL_CACHE.items()):
+                    if time.monotonic() - value[0] >= _SEARCH_ALL_POOL_TTL:
+                        _SEARCH_ALL_POOL_CACHE.pop(key, None)
+                while len(_SEARCH_ALL_POOL_CACHE) > 32:
+                    _SEARCH_ALL_POOL_CACHE.pop(next(iter(_SEARCH_ALL_POOL_CACHE)))
+            pool = merged.get("deduped_results", [])
+            total = len(pool)
+            if raw_mode:
+                # Compatibility mode returns the WHOLE pool. Slicing first and
+                # stripping the paging keys afterwards silently returned only the
+                # first page to every legacy caller.
+                merged["model_status"] = "disabled" if not use_model else merged.get("model_status")
+            else:
+                page, total, next_offset = _page_pool(pool, offset, page_limit)
+                merged["total"] = total
+                merged["returned"] = len(page)
+                merged["next_offset"] = next_offset
+                merged["deduped_results"] = page
+                if not use_model:
+                    merged["model_status"] = "disabled"
             await _run_synthesis(merged, query, arguments)
             merged["model_calls"] = llm.counts()
 
-            ok = bool(merged.get("total_raw", 0)) or bool(merged.get("deduped_results"))
+            if raw_mode:
+                # Compatibility mode preserves the historical exhaustive shape.
+                merged.pop("total", None)
+                merged.pop("returned", None)
+                merged.pop("next_offset", None)
+            else:
+                merged["results"] = merged.pop("deduped_results", [])
+                merged["lane_status"] = _lane_status_map(source_availability)
+                merged["sources_note"] = "sources/sources_used are synthesis-only citations"
+                if not use_model:
+                    merged["sources_used"] = None
+
+            ok = bool(merged.get("total_raw", 0)) or bool(merged.get("results", merged.get("deduped_results")))
             return _res(merged, ok)
 
         elif name == "papers":
