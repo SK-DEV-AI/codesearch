@@ -1370,6 +1370,9 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
                 data = {
                     "results": page, "total": total, "returned": len(page),
                     "next_offset": next_offset,
+                    "counts_note": ("total = items you can page through; "
+                                    "total_deduped = after merge+dedup; "
+                                    "total_raw = lane items before merge"),
                     "total_raw": cached_total_raw, "total_deduped": total,
                     "lane_status": _lane_status_map(cached_status),
                     "source_availability": cached_status, "model_status": "disabled",
@@ -1596,10 +1599,21 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
                                          "available, so results are deduped and "
                                          "hybrid-ranked without vectors")
             if merged.get("deduped_results"):
+                _before_rerank = len(merged["deduped_results"])
                 try:
                     merged["deduped_results"] = await _rerank(query, merged["deduped_results"], top_k=min(cnt * 2, 50))
                 except Exception as e:
                     logger.warning("reranker failed: %s", e)
+                # The reranker prunes to `count*2`, so the pageable pool is
+                # smaller than the deduped pool. Say which is which instead of
+                # leaving a caller to find `total` smaller than `total_deduped`
+                # with no explanation.
+                merged["total_before_rerank"] = _before_rerank
+                if len(merged["deduped_results"]) < _before_rerank:
+                    merged["pool_capped_by"] = ("reranker: kept the best "
+                                                f"{len(merged['deduped_results'])} of {_before_rerank} "
+                                                "(count*2, max 50). Ask with a bigger count "
+                                                "or raw=true for the whole pool.")
             if compact and merged.get("deduped_results"):
                 trimmed = []
                 for it in merged["deduped_results"][:10]:
@@ -1633,6 +1647,9 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
             else:
                 page, total, next_offset = _page_pool(pool, offset, page_limit)
                 merged["total"] = total
+                merged["counts_note"] = ("total = items you can page through; "
+                                         "total_deduped = after merge+dedup; "
+                                         "total_raw = lane items before merge")
                 merged["returned"] = len(page)
                 merged["next_offset"] = next_offset
                 merged["deduped_results"] = page
