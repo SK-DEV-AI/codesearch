@@ -16,6 +16,7 @@ from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from config import GH_TOKEN, SOFA_KEY, LI_KEY, close_http_client, get_http_client, api_error
 import llm
+import doctor
 from embed import _embed, _dedup_rank, _hybrid_rank
 from code_expand import expand_code_query
 from context7 import context7_resolve, search_llms_txt, context7_add_repo
@@ -160,6 +161,11 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "type": "object",
                 "properties": {},
             },
+        ),
+        Tool(
+            name="doctor",
+            description="Report which CodeSearch capability lanes are live, need setup, or are unavailable. Network and in-tool model probes are cached for about 10 minutes; keys are reported by name only, never value.",
+            input_schema={"type": "object", "properties": {"refresh": {"type": "boolean", "default": False, "description": "Force fresh probes instead of using the 10-minute cache."}}},
         ),
         Tool(
             name="wiki",
@@ -771,6 +777,8 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
         )
 
     try:
+        if name == "doctor":
+            return _res(await doctor.preflight(force=bool(arguments.get("refresh", False))))
         if name == "ping":
             c = get_http_client()
             results = {}
