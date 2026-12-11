@@ -692,9 +692,14 @@ def _lane_status_map(status: dict) -> dict:
     out = {}
     for name, status in (status or {}).items():
         low = str(status).lower()
-        if "error" in low or "timeout" in low:
+        # "failed: ..." is the prefix the lanes actually emit; matching only the
+        # bare words "error"/"timeout" turned a dead lane into "empty", which
+        # reads as "try a different query" when the truth is "this lane is down".
+        if (low.startswith(("failed", "error", "timeout"))
+                or "timed_out" in low or "timeout" in low
+                or "error" in low or "http 4" in low or "http 5" in low):
             verdict = "failed"
-        elif "0 results" in low:
+        elif "0 results" in low or "no results" in low:
             verdict = "empty"
         elif low.startswith("success"):
             verdict = "live"
@@ -1575,10 +1580,21 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
                 if embeds:
                     for fi, emb in zip(flat_items, embeds):
                         fi["_embedding"] = emb
+            # Rank unconditionally. It used to run only when a query embedding
+            # came back, so with embeddings unavailable `deduped_results` was
+            # never built at all: the canonical response returned an empty
+            # `results` list while 18 raw lane results sat next to it, and
+            # synthesis had nothing to summarise. _dedup_rank handles a None
+            # query embedding (title-only dedup) by design.
+            if flat_items:
                 deduped = _dedup_rank(flat_items, query_emb)
                 deduped = _hybrid_rank(deduped, query)
                 merged["deduped_results"] = deduped
                 merged["total_deduped"] = len(deduped)
+                if not query_emb:
+                    merged["ranking"] = ("lexical only: no query embedding was "
+                                         "available, so results are deduped and "
+                                         "hybrid-ranked without vectors")
             if merged.get("deduped_results"):
                 try:
                     merged["deduped_results"] = await _rerank(query, merged["deduped_results"], top_k=min(cnt * 2, 50))
