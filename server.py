@@ -155,6 +155,109 @@ def safe_float(v, default=0.0):
         return default
 
 
+# ───────────────────── structured results ─────────────────────
+# `structuredContent` is ADDITIVE: the text block is the same bytes it always
+# was, so a client that only reads text is unaffected. A successful call
+# mirrors its own text payload exactly (the text is parsed back, so the two
+# can never drift); a failed call always carries one uniform
+# {success, error, fix, detail} envelope so a model does not have to parse
+# prose to learn that nothing worked.
+#
+# `outputSchema` is declared ONLY where the shape is enforced for every
+# success path AND the error envelope: a strict client validates error results
+# against the same schema, so a success-only schema would reject a real error.
+#
+# Tools that deliberately get no schema: `doctor` (its success payload has no
+# `success` discriminator, and adding one would change the text block),
+# `search_all` (per-lane arrays change per release), and every other tool with
+# several unrelated success shapes. They still return structured content.
+
+_ERROR_OUTPUT_PROPERTIES = {
+    "success": {"type": "boolean"},
+    "error": {"type": "string"},
+    "fix": {"type": "string"},
+    "detail": {"type": "object"},
+}
+
+_PING_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "all_reachable": {"type": "boolean"},
+        "connectivity": {"type": "object"},
+        **_ERROR_OUTPUT_PROPERTIES,
+    },
+    "required": ["success"],
+    "additionalProperties": True,
+}
+
+_SEARCH_PACKAGE_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "name": {"type": "string"},
+        "version": {"type": "string"},
+        "versions": {"type": "array"},
+        "total": {"type": "integer"},
+        "dist_tags": {"type": "object"},
+        "time": {"type": "object"},
+        "cached": {"type": "boolean"},
+        "results": {},
+        "data": {},
+        "owners": {"type": "array"},
+        "nodes": {"type": "array"},
+        "edges": {"type": "array"},
+        "total_dependencies": {"type": "integer"},
+        **_ERROR_OUTPUT_PROPERTIES,
+    },
+    "required": ["success"],
+    "additionalProperties": True,
+}
+
+_VULNS_OUTPUT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "success": {"type": "boolean"},
+        "cached": {"type": "boolean"},
+        "reports": {"type": "array"},
+        "vulnerability": {"type": "object"},
+        "result": {"type": "object"},
+        "results": {"type": "array"},
+        **_ERROR_OUTPUT_PROPERTIES,
+    },
+    "required": ["success"],
+    "additionalProperties": True,
+}
+
+
+def _error_envelope(payload: dict[str, Any]) -> dict[str, Any]:
+    """One error shape for every failure, whatever the tool's own payload was.
+
+    `detail` keeps the original payload so a structured reader loses nothing.
+    """
+    fix = payload.get("fix") or payload.get("hint") or ""
+    if isinstance(fix, (list, tuple)):
+        fix = "; ".join(str(item) for item in fix)
+    error = payload.get("error") or payload.get("message") or "tool call failed"
+    return {"success": False, "error": str(error), "fix": str(fix),
+            "detail": payload}
+
+
+def _result(data: Any, *, is_error: bool) -> CallToolResult:
+    """Build a CallToolResult whose structured content can never disagree with
+    its text block: structured content is the parsed text payload itself."""
+    text = json.dumps(data, default=str)
+    structured = None
+    try:
+        parsed = json.loads(text)
+    except (TypeError, ValueError):
+        parsed = None
+    if isinstance(parsed, dict):
+        structured = _error_envelope(parsed) if is_error else parsed
+    return CallToolResult(content=[TextContent(type="text", text=text)],
+                          structured_content=structured, is_error=is_error)
+
+
 async def handle_list_tools(ctx, params) -> ListToolsResult:
     return ListToolsResult(tools=[
         Tool(
@@ -164,6 +267,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 "type": "object",
                 "properties": {},
             },
+            output_schema=_PING_OUTPUT_SCHEMA,
         ),
         Tool(
             name="doctor",
@@ -232,6 +336,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 },
                 "required": ["name", "action"],
             },
+            output_schema=_SEARCH_PACKAGE_OUTPUT_SCHEMA,
         ),
         Tool(
             name="so_search",
@@ -319,6 +424,7 @@ async def handle_list_tools(ctx, params) -> ListToolsResult:
                 },
                 "required": [],
             },
+            output_schema=_VULNS_OUTPUT_SCHEMA,
         ),
         Tool(
             name="docs",
@@ -822,16 +928,10 @@ async def handle_call_tool(ctx, params) -> CallToolResult:
     name = params.name
     arguments = params.arguments or {}
     if not isinstance(arguments, dict):
-        return CallToolResult(
-            content=[TextContent(type="text", text=json.dumps({"error": "arguments must be a dict"}))],
-            is_error=True,
-        )
+        return _result({"error": "arguments must be a dict"}, is_error=True)
 
     def _res(data, ok=True):
-        return CallToolResult(
-            content=[TextContent(type="text", text=json.dumps(data, default=str))],
-            is_error=not ok,
-        )
+        return _result(data, is_error=not ok)
 
     try:
         if name == "doctor":
